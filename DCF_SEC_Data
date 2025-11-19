@@ -1,0 +1,291 @@
+ === Public-Equity DCF Inputs from SEC (10-K only) ===
+# Paste this entire script and run. It will prompt for a ticker and save a CSV.
+
+import requests
+import pandas as pd
+from pathlib import Path
+
+UA = {
+    "User-Agent": "Skidmore Agency sec-research (daylan@skidmoreagency.com)",
+    "Accept": "application/json",
+    "Referer": "https://www.sec.gov/"
+}
+
+# ------------------ Helpers ------------------
+
+def ticker_to_cik(ticker: str) -> str:
+    url = "https://www.sec.gov/files/company_tickers.json"
+    r = requests.get(url, headers=UA, timeout=30)
+    r.raise_for_status()
+    for rec in r.json().values():
+        if rec["ticker"].upper() == ticker.upper():
+            cik = str(rec["cik_str"]).zfill(10)
+            print(f"\n{ticker.upper()} → CIK {cik}\n")
+            return cik
+    raise ValueError(f"Ticker not found: {ticker}")
+
+def get_latest_10k_fy(cik: str) -> int:
+    url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+    r = requests.get(url, headers=UA, timeout=30)
+    r.raise_for_status()
+    rec = r.json()["filings"]["recent"]
+    forms = rec["form"]
+    fys = rec.get("fy", [])
+    report_dates = rec.get("reportDate", [""] * len(forms))
+    # Prefer non-amended, then most recent period
+    idxs = [i for i, f in enumerate(forms) if f in ("10-K", "10-K/A")]
+    idxs = sorted(idxs, key=lambda i: (forms[i] == "10-K", report_dates[i]), reverse=True)
+    for i in idxs:
+        fy = None
+        if fys and fys[i]:
+            try:
+                fy = int(fys[i])
+            except:
+                fy = None
+        if fy is None and report_dates[i]:
+            fy = int(report_dates[i][:4])
+        if fy:
+            return fy
+    raise RuntimeError("Could not determine latest 10-K FY")
+
+def load_company_facts(cik: str) -> dict:
+    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+    r = requests.get(url, headers=UA, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+def pick_unit_series(fact_obj: dict, prefer=("USD","USDm","USD-thousands","USD $")) -> list:
+    """Prefer USD units; else take the first list-like unit bucket available."""
+    units = fact_obj.get("units", {})
+    for p in prefer:
+        if p in units:
+            return units[p]
+    for _, v in units.items():
+        if isinstance(v, list):
+            return v
+    return []
+
+def _derive_fy(pt: dict):
+    """Use explicit fy; else derive FY from the 'end' date."""
+    fy = pt.get("fy")
+    if fy not in (None, ""):
+        try:
+            return int(fy)
+        except:
+            pass
+    end = pt.get("end", "")
+    return int(end[:4]) if len(end) >= 4 and end[:4].isdigit() else None
+
+def extract_10k_by_fy(facts: dict, tag_list: list, target_fys: set) -> dict:
+    """
+    For each tag in tag_list, pull the latest 10-K/10-K-A value for each FY in target_fys.
+    Derives FY from 'end' when 'fy' is missing. Accepts any numeric unit if USD missing.
+    """
+    out = {}
+    gaap = facts.get("facts", {}).get("us-gaap", {})
+    for tag in tag_list:
+        if tag not in gaap:
+            continue
+        series = pick_unit_series(gaap[tag])
+        best = {}
+        for pt in series:
+            if pt.get("form") not in ("10-K", "10-K/A"):
+                continue
+            fy = _derive_fy(pt)
+            if fy is None or fy not in target_fys:
+                continue
+            val = pt.get("val")
+            if val is None:
+                continue
+            end = pt.get("end", "")
+            cur = best.get(fy)
+            if (cur is None) or (end > cur[1]):
+                try:
+                    best[fy] = (float(val), end)
+                except:
+                    continue
+        for fy, (val, _) in best.items():
+            out[fy] = val
+    return out
+
+def clamp_tax(x, lo=0.00, hi=0.40):
+    try:
+        return max(lo, min(hi, float(x)))
+    except:
+        return None
+
+# ------------------ GAAP Tag Map (broad) ------------------
+
+TAGS = {
+    # Revenue & operating structure
+    "revenue": [
+        "Revenues", "SalesRevenueNet",
+        "RevenueFromContractWithCustomerExcludingAssessedTax"
+    ],
+    "cogs": [
+        "CostOfGoodsAndServicesSold", "CostOfRevenue"
+    ],
+    "ebit": [
+        "OperatingIncomeLoss"
+    ],
+
+    # D&A: combined + components (covers Walmart patterns)
+    "d_and_a": [
+        "DepreciationDepletionAndAmortization",
+        "DepreciationAndAmortization",
+        "DepreciationAmortizationAndAccretionNet"
+    ],
+    "dep_only": [
+        "Depreciation",
+        "DepreciationExpense",
+        "DepreciationPropertyPlantAndEquipment",
+        "DepreciationAndAmortizationOfPropertyPlantAndEquipment"
+    ],
+    "amort_only": [
+        "AmortizationOfIntangibleAssets",
+        "AmortizationOfIntangibleAssetsExcludingGoodwill"
+    ],
+
+    # Capex variants
+    "capex": [
+        "PaymentsToAcquirePropertyPlantAndEquipment",
+        "PurchaseOfPropertyAndEquipment",
+        "PaymentsToAcquireProductiveAssets",
+        "CapitalExpendituresIncurredButNotYetPaid"
+    ],
+
+    # Taxes (expense vs cash paid)
+    "pretax_income": [
+        "IncomeBeforeIncomeTaxes",
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+    ],
+    "tax_expense": ["IncomeTaxExpenseBenefit"],
+    "taxes_paid": ["IncomeTaxesPaidNet", "PaymentsOfIncomeTaxes", "IncomeTaxesPaid"],
+
+    # Working capital (broadened)
+    "ar": ["AccountsReceivableNetCurrent","ReceivablesNetCurrent","TradeAndOtherReceivablesCurrent"],
+    "inventory": ["InventoryNet","InventoriesNet"],
+    "prepaid_other_ca": ["PrepaidExpenseCurrent","PrepaidExpenseAndOtherAssetsCurrent","ContractWithCustomerAssetCurrent"],
+    "other_ca": ["OtherAssetsCurrent"],
+
+    "ap": ["AccountsPayableCurrent","TradeAccountsPayableCurrent"],
+    "accrued": ["AccruedLiabilitiesCurrent","EmployeeRelatedLiabilitiesCurrent"],
+    "deferred_rev_cur": ["DeferredRevenueCurrent","ContractWithCustomerLiabilityCurrent","DeferredRevenueAndDepositsCurrent"],
+    "other_cl": ["OtherLiabilitiesCurrent"]
+}
+
+# ------------------ Main Runner ------------------
+
+def build_dcf_inputs_last5_wide():
+    ticker = input("Enter ticker symbol (e.g. AAPL, MSFT, LOVE): ").strip().upper()
+    cik = ticker_to_cik(ticker)
+    latest_fy = get_latest_10k_fy(cik)
+    target_fys = [latest_fy - i for i in range(4, -1, -1)]  # last 5 FYs
+    facts = load_company_facts(cik)
+
+    raw = {k: extract_10k_by_fy(facts, v, set(target_fys)) for k, v in TAGS.items()}
+
+    metrics = {}
+    prev_nwc = None
+
+    for fy in target_fys:
+        rev  = raw["revenue"].get(fy)
+        cogs = raw["cogs"].get(fy)
+        ebit = raw["ebit"].get(fy)
+
+        # Operating Expense: derive when missing
+        opex = None
+        if (rev is not None) and (cogs is not None) and (ebit is not None):
+            opex = rev - cogs - ebit
+
+        # D&A: sum any combination (combined + components)
+        da_sum = 0.0
+        has_da = False
+        for key in ("d_and_a", "dep_only", "amort_only"):
+            v = raw.get(key, {}).get(fy)
+            if v is not None:
+                da_sum += v
+                has_da = True
+        da = da_sum if has_da else None
+
+        capex = raw["capex"].get(fy)
+
+        pretax  = raw["pretax_income"].get(fy)
+        taxexp  = raw["tax_expense"].get(fy)
+        tax_rate = clamp_tax(taxexp/pretax) if (pretax not in (None, 0) and taxexp is not None) else None
+
+        # WC components
+        ar  = raw["ar"].get(fy)
+        inv = raw["inventory"].get(fy)
+        pre = raw["prepaid_other_ca"].get(fy)
+        oca = raw["other_ca"].get(fy)
+
+        ap   = raw["ap"].get(fy)
+        accr = raw["accrued"].get(fy)
+        defr = raw["deferred_rev_cur"].get(fy)
+        ocl  = raw["other_cl"].get(fy)
+
+        taxes_paid = raw["taxes_paid"].get(fy)
+
+        # NWC
+        nwc = None
+        if any(x is not None for x in [ar, inv, pre, oca]) and any(x is not None for x in [ap, accr, defr, ocl]):
+            nwc_assets = sum(v for v in [ar, inv, pre, oca] if v is not None)
+            nwc_liabs  = sum(v for v in [ap, accr, defr, ocl] if v is not None)
+            nwc = nwc_assets - nwc_liabs
+
+        delta_nwc = None if (nwc is None or prev_nwc is None) else (nwc - prev_nwc)
+        prev_nwc = nwc if nwc is not None else prev_nwc
+
+        # NOPAT & FCFF
+        nopat = ebit * (1 - tax_rate) if (ebit is not None and tax_rate is not None) else None
+        fcff = None
+        if None not in (nopat, da, capex, delta_nwc):
+            fcff = nopat + da - capex - delta_nwc
+
+        metrics[fy] = {
+            "Revenue": rev,
+            "COGS": cogs,
+            "Operating Expense": opex,
+            "EBIT": ebit,
+            "Tax Rate": tax_rate,
+            "D&A": da,
+            "CapEx": capex,
+            "A/R": ar,
+            "Inventory": inv,
+            "Prepaid & Other CA": pre,
+            "Other Current Assets": oca,
+            "A/P": ap,
+            "Accrued Liabilities": accr,
+            "Deferred Revenue": defr,
+            "Other Current Liab": ocl,
+            "NWC": nwc,
+            "ΔNWC": delta_nwc,
+            "Cash Taxes Paid": taxes_paid,
+            "FCFF": fcff
+        }
+
+    df = pd.DataFrame(metrics).round(2)
+    path = Path(f"{ticker}_dcf_inputs_last5_wide.csv")
+    df.to_csv(path)
+    print(f"\n✅ Saved wide-format table → {path.resolve()}\n")
+    try:
+        display(df)
+    except Exception:
+        print(df)
+
+# ------------------ (Optional) Debug tool ------------------
+def debug_tag(facts: dict, tag: str):
+    """Prints the raw rows for a GAAP tag so you can see forms/FY/periods/values."""
+    gaap = facts.get("facts", {}).get("us-gaap", {})
+    if tag not in gaap:
+        print(f"[debug] tag missing: {tag}")
+        return
+    series = pick_unit_series(gaap[tag])
+    print(f"[debug] {tag} rows (form, fy, end, val):")
+    for pt in sorted(series, key=lambda x: (str(x.get('fy')), str(x.get('end')))):
+        print(" ", pt.get("form"), pt.get("fy"), pt.get("end"), pt.get("val"))
+
+# ------------------ Run ------------------
+if __name__ == "__main__":
+    build_dcf_inputs_last5_wide()
